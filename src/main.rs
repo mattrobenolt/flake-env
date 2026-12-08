@@ -2,8 +2,8 @@
 //!
 //! The direnvrc shim evaluates the shell code this binary prints, which is how
 //! direnv receives an environment. Everything nix-direnv does in shell happens
-//! here: version checks, the profile hash, the mtime scan, the reload helper,
-//! the watch blob, gcroot registration and the environment cache.
+//! here: the profile hash, the mtime scan, the reload helper, the watch blob,
+//! gcroot registration and the environment cache.
 //!
 //! Processes remain only where nix is required: `nix print-dev-env` for an
 //! environment that is not cached, `nix flake archive` when an input is
@@ -157,10 +157,15 @@ fn run() -> Result<String, Box<dyn Error>> {
     } else {
         let out = renew(&dir, &profile, &rc, &args, &flake_dir, flake_uri, &mut t);
         t.mark("renew");
-        if out.is_ok() {
-            store_cached(expr, &watched, &rc, &profile, &flake_dir);
+        match out? {
+            Some(renewed) => {
+                store_cached(expr, &watched, &renewed);
+                renewed.rc
+            }
+            // Evaluation failed and the previous environment is in use. Do not
+            // cache it under the broken flake's contents.
+            None => rc,
         }
-        out?
     };
 
     // Register the watches direnv uses to decide that this environment is
@@ -214,6 +219,14 @@ fn is_fresh(rc: &Path, profile: &Path, watched: &[PathBuf]) -> bool {
     true
 }
 
+/// What a rebuild produced, in the form the shared cache stores.
+struct Renewed {
+    rc: PathBuf,
+    text: String,
+    env_path: PathBuf,
+    inputs: Vec<PathBuf>,
+}
+
 fn renew(
     dir: &Path,
     profile: &Path,
@@ -222,7 +235,7 @@ fn renew(
     flake_dir: &Path,
     flake_uri: &str,
     t: &mut Timings,
-) -> Result<PathBuf, Box<dyn Error>> {
+) -> Result<Option<Renewed>, Box<dyn Error>> {
     let tmp = dir.join(format!("flake-tmp-profile.{}", std::process::id()));
     let log_path = dir.join("nix-output.log");
 
@@ -247,44 +260,44 @@ fn renew(
                 "flake-env: devShell evaluation failed, keeping the previous environment (see {})",
                 log_path.display()
             );
-            return Ok(rc.to_path_buf());
+            return Ok(None);
         }
         return Err(format!("nix print-dev-env failed; see {}", log_path.display()).into());
     }
 
-    let text = pin_build_top(
-        String::from_utf8(output.stdout)?.trim_end_matches('\n'),
-        dir,
-    )?;
+    let text = format!(
+        "{}\n",
+        pin_build_top(
+            String::from_utf8(output.stdout)?.trim_end_matches('\n'),
+            dir,
+        )?
+    );
     clean_gcroots(dir)?;
-    fs::write(rc, format!("{text}\n"))?;
+    fs::write(rc, &text)?;
     t.mark("write rc");
 
-    let mut pairs = Vec::new();
     // `--profile` leaves a chain of relative links; the root has to point at
-    // the store path itself, or it dangles after the temporary links are
-    // cleaned up.
-    let target = fs::canonicalize(&tmp)
+    // the store path itself, or it dangles when the temporary links go.
+    let env_path = fs::canonicalize(&tmp)
         .map_err(|err| format!("print-dev-env left no profile at {}: {err}", tmp.display()))?;
-    pairs.push((profile.to_path_buf(), target));
+    let mut pairs = vec![(profile.to_path_buf(), env_path.clone())];
     pairs.extend(input_pairs(dir, flake_dir, flake_uri)?);
+    let inputs = pairs[1..]
+        .iter()
+        .map(|(_, target)| target.clone())
+        .collect();
     t.mark("input paths");
 
     root(daemon, &pairs);
     t.mark("roots");
 
-    let _ = fs::remove_file(&tmp);
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("flake-tmp-profile")
-        {
-            remove_path(&entry.path());
-        }
-    }
-    Ok(rc.to_path_buf())
+    remove_prefixed(dir, &["flake-tmp-profile"])?;
+    Ok(Some(Renewed {
+        rc: rc.to_path_buf(),
+        text,
+        env_path,
+        inputs,
+    }))
 }
 
 /// Replace the scratch-directory line so the cached environment no longer
@@ -326,17 +339,21 @@ fn remove_path(path: &Path) {
     };
 }
 
-fn clean_gcroots(dir: &Path) -> Result<(), Box<dyn Error>> {
-    let _ = fs::remove_dir_all(dir.join("flake-inputs"));
+fn remove_prefixed(dir: &Path, prefixes: &[&str]) -> Result<(), Box<dyn Error>> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("flake-profile") && !name.starts_with("nix-profile") {
-            continue;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+            remove_path(&entry.path());
         }
-        remove_path(&entry.path());
     }
     Ok(())
+}
+
+fn clean_gcroots(dir: &Path) -> Result<(), Box<dyn Error>> {
+    let _ = fs::remove_dir_all(dir.join("flake-inputs"));
+    remove_prefixed(dir, &["flake-profile", "nix-profile"])
 }
 
 /// Link path and store path for each input, as `.direnv/flake-inputs/<name>`.
@@ -395,6 +412,20 @@ fn archive_store_paths(flake_dir: &Path, flake_uri: &str) -> Result<Vec<PathBuf>
     Ok(paths)
 }
 
+fn archive_command(target: &str) -> Command {
+    let mut cmd = nix();
+    cmd.args([
+        "flake",
+        "archive",
+        "--json",
+        "--no-write-lock-file",
+        "--",
+        target,
+    ])
+    .stderr(Stdio::null());
+    cmd
+}
+
 fn flake_archive(flake_dir: &Path, flake_uri: &str) -> Result<String, Box<dyn Error>> {
     // Fallback for inputs that cannot be resolved from the lock file. The
     // call re-ingests every input, which costs seconds on a first run.
@@ -410,18 +441,7 @@ fn flake_archive(flake_dir: &Path, flake_uri: &str) -> Result<String, Box<dyn Er
                 fs::copy(&source, copy.join(name))?;
             }
         }
-        let output = nix()
-            .args([
-                "flake",
-                "archive",
-                "--json",
-                "--no-write-lock-file",
-                "--",
-                "path:.",
-            ])
-            .current_dir(&copy)
-            .stderr(Stdio::null())
-            .output();
+        let output = archive_command("path:.").current_dir(&copy).output();
         let _ = fs::remove_dir_all(&copy);
         if let Ok(output) = output
             && output.status.success()
@@ -430,17 +450,7 @@ fn flake_archive(flake_dir: &Path, flake_uri: &str) -> Result<String, Box<dyn Er
         }
     }
 
-    let output = nix()
-        .args([
-            "flake",
-            "archive",
-            "--json",
-            "--no-write-lock-file",
-            "--",
-            flake_uri,
-        ])
-        .stderr(Stdio::null())
-        .output()?;
+    let output = archive_command(flake_uri).output()?;
     if !output.status.success() {
         return Err("nix flake archive failed".into());
     }
@@ -775,7 +785,8 @@ fn cache_store(key: &str, rc: &str, env_path: &Path, inputs: &[PathBuf]) {
     let dir = root.join(key);
     let staging = root.join(format!(".{key}.{}", std::process::id()));
     let _ = fs::remove_dir_all(&staging);
-    if fs::create_dir_all(&staging).is_err() {
+    if let Err(err) = fs::create_dir_all(&staging) {
+        debug!("cache staging: {err}");
         return;
     }
     let env_file = env_path.to_string_lossy().into_owned();
@@ -783,23 +794,25 @@ fn cache_store(key: &str, rc: &str, env_path: &Path, inputs: &[PathBuf]) {
         .iter()
         .map(|path| format!("{}\n", path.display()))
         .collect::<String>();
-    if fs::write(staging.join("rc"), rc).is_err()
-        || fs::write(staging.join("env"), env_file).is_err()
-        || fs::write(staging.join("inputs"), inputs_file).is_err()
-    {
+    let written = fs::write(staging.join("rc"), rc)
+        .and_then(|()| fs::write(staging.join("env"), env_file))
+        .and_then(|()| fs::write(staging.join("inputs"), inputs_file));
+    if let Err(err) = written {
+        debug!("cache write: {err}");
         let _ = fs::remove_dir_all(&staging);
         return;
     }
     let _ = fs::remove_dir_all(&dir);
-    if fs::rename(&staging, &dir).is_err() {
+    if let Err(err) = fs::rename(&staging, &dir) {
+        debug!("cache rename: {err}");
         let _ = fs::remove_dir_all(&staging);
         return;
     }
     cache_prune(&root);
 }
 
-/// Drop entries that nothing has used for a month. Called on write, so the
-/// cache cannot grow without bound.
+/// Drop entries written more than a month ago. Called on write, so the cache
+/// cannot grow without bound.
 fn cache_prune(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -855,26 +868,17 @@ fn restore_cached(expr: &str, watched: &[PathBuf], dir: &Path, profile: &Path, r
 
 /// Record the environment just built, so the next project with the same flake
 /// contents does not evaluate it again.
-fn store_cached(expr: &str, watched: &[PathBuf], rc: &Path, profile: &Path, flake_dir: &Path) {
-    let cwd = env::current_dir().unwrap_or_default();
-    let (Some(key), Ok(text), Ok(env_path)) = (
-        cache_key(expr, watched),
-        fs::read_to_string(rc),
-        fs::canonicalize(profile),
-    ) else {
+fn store_cached(expr: &str, watched: &[PathBuf], renewed: &Renewed) {
+    let Some(key) = cache_key(expr, watched) else {
         return;
     };
     // Anything that names this project becomes a placeholder, so one entry
     // serves every checkout with the same flake contents. The layout
     // directory and variables such as `out` and `NIX_LDFLAGS` all hang off
     // the project directory.
-    let text = placeholder_project(&text, &cwd);
-    let inputs = input_store_paths(&flake_dir.join("flake.lock"))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|path| path.exists())
-        .collect::<Vec<_>>();
-    cache_store(&key, &text, &env_path, &inputs);
+    let cwd = env::current_dir().unwrap_or_default();
+    let text = placeholder_project(&renewed.text, &cwd);
+    cache_store(&key, &text, &renewed.env_path, &renewed.inputs);
 }
 
 // --- nix daemon client ------------------------------------------------------
@@ -1026,17 +1030,20 @@ fn root(daemon: std::thread::JoinHandle<Option<Daemon>>, pairs: &[(PathBuf, Path
         pairs.len()
     );
     for (link, target) in pairs {
-        let _ = nix()
+        match nix()
             .args(["build", "--out-link"])
             .arg(link)
             .arg(target)
             .stderr(Stdio::null())
-            .status();
+            .status()
+        {
+            Ok(status) if status.success() => {}
+            Ok(status) => debug!("nix build --out-link {} exited {status}", link.display()),
+            Err(err) => debug!("nix build --out-link {} failed: {err}", link.display()),
+        }
     }
 }
 
-/// Symlink each link/target pair and register it as a gcroot over one daemon
-/// connection. Returns false when the daemon is not reachable or refuses.
 /// Nix base32, used for store paths and gcroot names.
 fn nix_base32(data: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
@@ -1055,16 +1062,21 @@ fn nix_base32(data: &[u8]) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// Nix registers an indirect root as a symlink in `gcroots/auto` whose name is
-/// the SHA-1 of the root link path, in Nix base32. Reproducing the name lets us
-/// see that a root is already in place and skip the daemon connection.
-fn auto_root_path(link: &Path) -> Option<PathBuf> {
+/// The path Nix uses for a gcroot link: absolute, with symlinked ancestors
+/// resolved and the last component kept.
+fn canonical_link(link: &Path) -> Option<PathBuf> {
     let absolute = absolute_lexical(link);
-    let absolute = match (absolute.parent(), absolute.file_name()) {
-        (Some(parent), Some(name)) => fs::canonicalize(parent).ok()?.join(name),
-        _ => absolute,
-    };
-    let digest = Sha1::digest(absolute.to_string_lossy().as_bytes());
+    match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(name)) => Some(fs::canonicalize(parent).ok()?.join(name)),
+        _ => Some(absolute),
+    }
+}
+
+/// Nix names an indirect root after the SHA-1 of the link path, in Nix base32.
+/// Reproducing the name lets us see that a root is already in place and skip
+/// the daemon connection.
+fn auto_root_path(link: &Path) -> Option<PathBuf> {
+    let digest = Sha1::digest(link.to_string_lossy().as_bytes());
     let state = env::var("NIX_STATE_DIR").unwrap_or_else(|_| "/nix/var/nix".into());
     Some(
         PathBuf::from(state)
@@ -1078,10 +1090,12 @@ fn already_rooted(link: &Path) -> bool {
         return false;
     };
     fs::read_link(&auto)
-        .map(|target| target == absolute_lexical(link))
+        .map(|target| target == link)
         .unwrap_or(false)
 }
 
+/// Symlink each link/target pair and register it as a gcroot over one daemon
+/// connection. Returns false when the daemon is not reachable or refuses.
 fn register_gcroots(
     daemon: std::thread::JoinHandle<Option<Daemon>>,
     pairs: &[(PathBuf, PathBuf)],
@@ -1089,18 +1103,26 @@ fn register_gcroots(
     if pairs.is_empty() {
         return true;
     }
+    let Ok(cwd) = env::current_dir() else {
+        return false;
+    };
     let mut pending = Vec::new();
     for (link, target) in pairs {
-        let absolute = match env::current_dir() {
-            Ok(dir) => dir.join(link),
-            Err(_) => return false,
+        let link = if link.is_absolute() {
+            link.clone()
+        } else {
+            cwd.join(link)
         };
-        let _ = fs::remove_file(&absolute);
-        if symlink(target, &absolute).is_err() {
+        let Some(link) = canonical_link(&link) else {
+            return false;
+        };
+        // A directory here is not ours to remove.
+        let _ = fs::remove_file(&link);
+        if symlink(target, &link).is_err() {
             return false;
         }
-        if !already_rooted(&absolute) {
-            pending.push(absolute);
+        if !already_rooted(&link) {
+            pending.push(link);
         }
     }
     if pending.is_empty() {
