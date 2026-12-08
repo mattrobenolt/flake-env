@@ -60,7 +60,7 @@ fi
 # its watches and its environment diff.
 unset DIRENV_WATCHES DIRENV_DIFF DIRENV_DIR DIRENV_FILE
 
-rm -rf "$work/fixture" "$work/floor" "$work"/config-* "$work"/tmp.* "$work/results"
+rm -rf "$work"
 mkdir -p "$results"
 
 # Disposable git checkout. A real project is a git worktree, and git keeps

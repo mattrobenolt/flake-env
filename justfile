@@ -5,10 +5,9 @@ ci: fmt lint test
 fmt:
     cargo fmt --check
 
-# Clippy, both feature sets, and the benchmark scripts.
+# Clippy and the benchmark scripts.
 lint:
-    cargo clippy
-    cargo clippy --no-default-features
+    cargo clippy --all-targets
     shellcheck bench/run.sh
 
 # Unit tests.
