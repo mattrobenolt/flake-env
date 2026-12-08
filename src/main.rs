@@ -1,13 +1,15 @@
 //! flake-env: a cached devShell for direnv, flake-only.
 //!
-//! This is a transcription of nix-direnv's `use_flake` with the shell work
-//! moved in-process. The binary prints shell code and the simpled direnvrc
-//! evaluates it, which is how direnv applies an environment.
+//! The direnvrc shim evaluates the shell code this binary prints, which is how
+//! direnv receives an environment. Everything nix-direnv does in shell happens
+//! here: version checks, the profile hash, the mtime scan, the reload helper,
+//! the watch blob, gcroot registration and the environment cache.
 //!
-//! What stayed an external process: the three nix commands that need the
-//! daemon, and one `direnv watch` call. Everything else that nix-direnv
-//! spawned is done here: version checks, the profile hash, the mtime scan,
-//! the reload helper, the temp directory and its cleanup.
+//! Processes remain only where nix is required: `nix print-dev-env` for an
+//! environment that is not cached, `nix flake archive` when an input is
+//! missing from the store, and `nix build --out-link` if the daemon refuses a
+//! root. `direnv watch` is a fallback for a watch list this code cannot
+//! decode.
 
 use std::env;
 use std::error::Error;
@@ -28,6 +30,15 @@ use nix_derivation::store_path::{StoreDir, StorePath};
 use nix_flake_lock::{LockFile, NodeKind};
 use sha1::{Digest, Sha1};
 use sha2::{Digest as _, Sha256};
+
+/// Print a diagnostic when `FLAKE_ENV_DEBUG` is set.
+macro_rules! debug {
+    ($($arg:tt)*) => {
+        if std::env::var_os("FLAKE_ENV_DEBUG").is_some() {
+            eprintln!("flake-env: {}", format_args!($($arg)*));
+        }
+    };
+}
 
 /// The line `nix print-dev-env` emits for its scratch directory. nix-direnv
 /// creates that directory and deletes it again on every import, two processes
@@ -191,12 +202,16 @@ fn is_fresh(rc: &Path, profile: &Path, watched: &[PathBuf]) -> bool {
     let Ok(rc_time) = rc_meta.modified() else {
         return false;
     };
-    watched.iter().all(|file| {
-        fs::metadata(file)
-            .and_then(|meta| meta.modified())
-            .map(|time| time <= rc_time)
-            .unwrap_or(true)
-    })
+    for file in watched {
+        // A file that is not there cannot be newer than the cache.
+        let Ok(modified) = fs::metadata(file).and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if modified > rc_time {
+            return false;
+        }
+    }
+    true
 }
 
 fn renew(
@@ -255,17 +270,7 @@ fn renew(
     pairs.extend(input_pairs(dir, flake_dir, flake_uri)?);
     t.mark("input paths");
 
-    let rooted = register_gcroots(daemon, &pairs);
-    if !rooted {
-        for (link, target) in &pairs {
-            let _ = nix()
-                .args(["build", "--out-link"])
-                .arg(link)
-                .arg(target)
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
+    root(daemon, &pairs);
     t.mark("roots");
 
     let _ = fs::remove_file(&tmp);
@@ -276,12 +281,7 @@ fn renew(
             .to_string_lossy()
             .starts_with("flake-tmp-profile")
         {
-            let path = entry.path();
-            let _ = if path.is_dir() {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            };
+            remove_path(&entry.path());
         }
     }
     Ok(rc.to_path_buf())
@@ -313,6 +313,19 @@ fn pin_build_top(text: &str, dir: &Path) -> Result<String, Box<dyn Error>> {
     Ok(out)
 }
 
+/// Remove a file, symlink or directory. `is_dir` follows symlinks, which sent
+/// the profile links to `remove_dir_all` and left them behind.
+fn remove_path(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let _ = if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+}
+
 fn clean_gcroots(dir: &Path) -> Result<(), Box<dyn Error>> {
     let _ = fs::remove_dir_all(dir.join("flake-inputs"));
     for entry in fs::read_dir(dir)? {
@@ -321,14 +334,23 @@ fn clean_gcroots(dir: &Path) -> Result<(), Box<dyn Error>> {
         if !name.starts_with("flake-profile") && !name.starts_with("nix-profile") {
             continue;
         }
-        let path = entry.path();
-        let _ = if path.is_dir() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
-        };
+        remove_path(&entry.path());
     }
     Ok(())
+}
+
+/// Link path and store path for each input, as `.direnv/flake-inputs/<name>`.
+fn link_pairs(inputs: &Path, paths: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+    paths
+        .iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (inputs.join(name), path.clone())
+        })
+        .collect()
 }
 
 /// The gcroot links for the flake's inputs: `.direnv/flake-inputs/<name>`
@@ -342,19 +364,13 @@ fn input_pairs(
     fs::create_dir_all(&inputs)?;
 
     let computed = input_store_paths(&flake_dir.join("flake.lock"));
-    if env::var_os("FLAKE_ENV_DEBUG").is_some() {
-        match &computed {
-            Ok(paths) => {
-                for path in paths {
-                    eprintln!(
-                        "flake-env: input {} exists={}",
-                        path.display(),
-                        path.exists()
-                    );
-                }
+    match &computed {
+        Ok(paths) => {
+            for path in paths {
+                debug!("input {} exists={}", path.display(), path.exists());
             }
-            Err(err) => eprintln!("flake-env: lock not usable: {err}"),
         }
+        Err(err) => debug!("lock not usable: {err}"),
     }
     let store_paths = match computed {
         Ok(paths) if !paths.is_empty() && paths.iter().all(|path| path.exists()) => paths,
@@ -363,16 +379,7 @@ fn input_pairs(
         _ => archive_store_paths(flake_dir, flake_uri)?,
     };
 
-    Ok(store_paths
-        .into_iter()
-        .map(|path| {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            (inputs.join(name), path)
-        })
-        .collect())
+    Ok(link_pairs(&inputs, &store_paths))
 }
 
 fn archive_store_paths(flake_dir: &Path, flake_uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error>> {
@@ -474,31 +481,21 @@ fn input_store_paths(lock_path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
 /// direnv stores its watch list as base64(zlib(JSON)) in `DIRENV_WATCHES`.
 /// Reproducing it costs microseconds; asking direnv costs a process.
 fn watch_entries(files: &[PathBuf], rc: &Path) -> Option<String> {
-    let debug = env::var_os("FLAKE_ENV_DEBUG").is_some();
     let mut entries: Vec<serde_json::Value> = match env::var("DIRENV_WATCHES") {
         Ok(raw) if !raw.is_empty() => {
-            let compressed = match URL_SAFE.decode(&raw) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    if debug {
-                        eprintln!("flake-env: watch decode base64: {err}");
-                    }
-                    return None;
-                }
-            };
+            let compressed = URL_SAFE
+                .decode(&raw)
+                .inspect_err(|err| debug!("watch decode base64: {err}"))
+                .ok()?;
             let mut json = Vec::new();
             if let Err(err) = ZlibDecoder::new(&compressed[..]).read_to_end(&mut json) {
-                if debug {
-                    eprintln!("flake-env: watch decode zlib: {err}");
-                }
+                debug!("watch decode zlib: {err}");
                 return None;
             }
             match serde_json::from_slice(&json) {
                 Ok(entries) => entries,
                 Err(err) => {
-                    if debug {
-                        eprintln!("flake-env: watch decode json: {err}");
-                    }
+                    debug!("watch decode json: {err}");
                     return None;
                 }
             }
@@ -605,17 +602,18 @@ fn install_reload(dir: &Path) -> Result<(), Box<dyn Error>> {
     let pwd = env::current_dir()?;
     let pwd = pwd.display();
     let script = format!(
-        "#!/usr/bin/env bash\n\
-         set -e\n\
-         if [[ ! -d \"{pwd}\" ]]; then\n\
-         \x20 echo \"Cannot find source directory; Did you move it?\"\n\
-         \x20 echo \"(Looking for \"{pwd}\")\"\n\
-         \x20 echo 'Cannot force reload with this script - use \"direnv reload\" manually and then try again'\n\
-         \x20 exit 1\n\
-         fi\n\
-         \n\
-         # rebuild the cache forcefully\n\
-         _nix_direnv_force_reload=1 direnv exec \"{pwd}\" true\n"
+        r#"#!/usr/bin/env bash
+set -e
+if [[ ! -d "{pwd}" ]]; then
+  echo "Cannot find source directory; Did you move it?"
+  echo "(Looking for "{pwd}")"
+  echo 'Cannot force reload with this script - use "direnv reload" manually and then try again'
+  exit 1
+fi
+
+# rebuild the cache forcefully
+_nix_direnv_force_reload=1 direnv exec "{pwd}" true
+"#
     );
 
     if fs::read_to_string(&path).is_ok_and(|existing| existing == script) {
@@ -638,11 +636,16 @@ fn nix() -> Command {
     cmd
 }
 
-fn sha1_hex(bytes: &[u8]) -> String {
-    let digest = Sha1::digest(bytes);
-    let mut out = String::with_capacity(40);
-    let _ = write!(out, "{digest:x}");
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
     out
+}
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    hex(&Sha1::digest(bytes))
 }
 
 fn shell_quote(value: &str) -> String {
@@ -666,7 +669,7 @@ fn shell_quote(value: &str) -> String {
 // same files that decide staleness also decide the answer, so their contents
 // are the key and the result can live outside the project.
 
-const CACHE_FORMAT: &str = "flake-env-env-v1";
+const CACHE_FORMAT: &str = "flake-env-env-v2";
 
 /// Stands in for the project directory inside a cached rc, so one entry
 /// serves every checkout with the same flake contents.
@@ -734,12 +737,7 @@ fn cache_key(expr: &str, watched: &[PathBuf]) -> Option<String> {
         hasher.update([0u8, b'e']);
         hasher.update(&bytes);
     }
-    let digest = hasher.finalize();
-    let mut key = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(key, "{byte:02x}");
-    }
-    Some(key)
+    Some(hex(&hasher.finalize()))
 }
 
 struct CachedEnv {
@@ -751,19 +749,17 @@ struct CachedEnv {
 fn cache_load(key: &str) -> Option<CachedEnv> {
     let dir = cache_root()?.join(key);
     let rc = fs::read_to_string(dir.join("rc")).ok()?;
-    let meta: serde_json::Value =
-        serde_json::from_slice(&fs::read(dir.join("meta.json")).ok()?).ok()?;
-    let env_path = PathBuf::from(meta.get("env")?.as_str()?);
+    let env_path = PathBuf::from(fs::read_to_string(dir.join("env")).ok()?);
     if fs::metadata(&env_path).is_err() {
         return None;
     }
-    let mut inputs = Vec::new();
-    for input in meta.get("inputs")?.as_array()? {
-        let path = PathBuf::from(input.as_str()?);
-        if fs::metadata(&path).is_err() {
-            return None;
-        }
-        inputs.push(path);
+    let inputs: Vec<PathBuf> = fs::read_to_string(dir.join("inputs"))
+        .ok()?
+        .lines()
+        .map(PathBuf::from)
+        .collect();
+    if inputs.iter().any(|path| fs::metadata(path).is_err()) {
+        return None;
     }
     Some(CachedEnv {
         rc,
@@ -782,12 +778,14 @@ fn cache_store(key: &str, rc: &str, env_path: &Path, inputs: &[PathBuf]) {
     if fs::create_dir_all(&staging).is_err() {
         return;
     }
-    let meta = serde_json::json!({
-        "env": env_path.to_string_lossy(),
-        "inputs": inputs.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
-    });
+    let env_file = env_path.to_string_lossy().into_owned();
+    let inputs_file = inputs
+        .iter()
+        .map(|path| format!("{}\n", path.display()))
+        .collect::<String>();
     if fs::write(staging.join("rc"), rc).is_err()
-        || fs::write(staging.join("meta.json"), meta.to_string()).is_err()
+        || fs::write(staging.join("env"), env_file).is_err()
+        || fs::write(staging.join("inputs"), inputs_file).is_err()
     {
         let _ = fs::remove_dir_all(&staging);
         return;
@@ -847,26 +845,11 @@ fn restore_cached(expr: &str, watched: &[PathBuf], dir: &Path, profile: &Path, r
         return false;
     }
 
-    let mut pairs = vec![(profile.to_path_buf(), cached.env_path.clone())];
     let inputs = dir.join("flake-inputs");
     let _ = fs::create_dir_all(&inputs);
-    for path in &cached.inputs {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        pairs.push((inputs.join(name), path.clone()));
-    }
-    if !register_gcroots(daemon, &pairs) {
-        for (link, target) in &pairs {
-            let _ = nix()
-                .args(["build", "--out-link"])
-                .arg(link)
-                .arg(target)
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
+    let mut pairs = vec![(profile.to_path_buf(), cached.env_path.clone())];
+    pairs.extend(link_pairs(&inputs, &cached.inputs));
+    root(daemon, &pairs);
     true
 }
 
@@ -922,85 +905,60 @@ struct Daemon {
 
 impl Daemon {
     fn connect() -> Option<Self> {
-        let debug = env::var_os("FLAKE_ENV_DEBUG").is_some();
         let socket = socket_path()?;
         let stream = match UnixStream::connect(&socket) {
             Ok(stream) => stream,
             Err(err) => {
-                if debug {
-                    eprintln!("flake-env: daemon connect {}: {err}", socket.display());
-                }
+                debug!("daemon connect {}: {err}", socket.display());
                 return None;
             }
         };
         let mut daemon = Self { stream };
-
-        daemon.put_u64(WORKER_MAGIC_1);
-        daemon.put_u64(CLIENT_VERSION);
-        if let Err(err) = daemon.stream.flush() {
-            if debug {
-                eprintln!("flake-env: daemon flush: {err}");
-            }
-            return None;
-        }
-
-        let magic = match daemon.get_u64() {
-            Ok(magic) => magic,
+        match daemon.handshake() {
+            Ok(()) => Some(daemon),
             Err(err) => {
-                if debug {
-                    eprintln!("flake-env: daemon read magic: {err}");
-                }
-                return None;
+                debug!("daemon handshake: {err}");
+                None
             }
-        };
+        }
+    }
+
+    /// Magic, protocol version, the two obsolete fields the daemon still reads,
+    /// and the stderr terminator that closes its startup logging phase.
+    fn handshake(&mut self) -> Result<(), Box<dyn Error>> {
+        let mut greeting = Vec::with_capacity(16);
+        greeting.extend_from_slice(&WORKER_MAGIC_1.to_le_bytes());
+        greeting.extend_from_slice(&CLIENT_VERSION.to_le_bytes());
+        self.stream.write_all(&greeting)?;
+        self.stream.flush()?;
+
+        let magic = self.get_u64()?;
         if magic != WORKER_MAGIC_2 {
-            if debug {
-                eprintln!("flake-env: daemon magic {magic:#x}");
-            }
-            return None;
+            return Err(format!("daemon magic {magic:#x}").into());
         }
-        let version = match daemon.get_u64() {
-            Ok(version) => version,
-            Err(err) => {
-                if debug {
-                    eprintln!("flake-env: daemon read version: {err}");
-                }
-                return None;
-            }
-        };
+        let version = self.get_u64()?;
         if version >> 8 != 1 || version & 0xff < 10 {
-            if debug {
-                eprintln!("flake-env: daemon version {version:#x}");
-            }
-            return None;
+            return Err(format!("daemon protocol version {version:#x}").into());
         }
 
-        // Both are obsolete values the daemon still reads for 1.11 and 1.14.
-        daemon.put_u64(0);
-        daemon.put_u64(0);
-        if let Err(err) = daemon.stream.flush() {
-            if debug {
-                eprintln!("flake-env: daemon flush: {err}");
-            }
-            return None;
-        }
-
-        // The daemon closes its startup logging phase with a stderr
-        // terminator before it reads the first operation.
-        if let Err(err) = daemon.read_stderr() {
-            if debug {
-                eprintln!("flake-env: daemon handshake: {err}");
-            }
-            return None;
-        }
-        Some(daemon)
+        // Obsolete CPU affinity and reserve space. The daemon reads both for
+        // protocol 1.11 and 1.14.
+        self.stream.write_all(&[0u8; 16])?;
+        self.stream.flush()?;
+        self.read_stderr()
     }
 
     /// Register `link` as an indirect root. The link must already point at the
     /// store path it is meant to keep alive.
     fn add_indirect_root(&mut self, link: &Path) -> Result<(), Box<dyn Error>> {
-        self.put_u64(OP_ADD_INDIRECT_ROOT);
-        self.put_str(&link.to_string_lossy())?;
+        let path = link.to_string_lossy();
+        let mut frame = Vec::with_capacity(16 + path.len());
+        frame.extend_from_slice(&OP_ADD_INDIRECT_ROOT.to_le_bytes());
+        frame.extend_from_slice(&(path.len() as u64).to_le_bytes());
+        frame.extend_from_slice(path.as_bytes());
+        frame.resize(16 + path.len().div_ceil(8) * 8, 0);
+
+        self.stream.write_all(&frame)?;
         self.stream.flush()?;
         self.read_stderr()?;
         let _result = self.get_u64()?;
@@ -1024,18 +982,6 @@ impl Daemon {
         }
     }
 
-    fn put_u64(&mut self, value: u64) {
-        let _ = self.stream.write_all(&value.to_le_bytes());
-    }
-
-    fn put_str(&mut self, value: &str) -> Result<(), Box<dyn Error>> {
-        self.put_u64(value.len() as u64);
-        self.stream.write_all(value.as_bytes())?;
-        let padding = (8 - value.len() % 8) % 8;
-        self.stream.write_all(&[0u8; 8][..padding])?;
-        Ok(())
-    }
-
     fn get_u64(&mut self) -> Result<u64, Box<dyn Error>> {
         let mut bytes = [0u8; 8];
         self.stream.read_exact(&mut bytes)?;
@@ -1056,21 +1002,41 @@ impl Daemon {
 }
 
 fn socket_path() -> Option<PathBuf> {
-    match env::var("NIX_REMOTE") {
-        Ok(remote) if remote.starts_with("unix://") => {
-            return Some(PathBuf::from(remote.trim_start_matches("unix://")));
+    if let Ok(remote) = env::var("NIX_REMOTE") {
+        if let Some(path) = remote.strip_prefix("unix://") {
+            return Some(PathBuf::from(path));
         }
-        Ok(remote) if remote.is_empty() || remote == "auto" || remote == "daemon" => {}
-        Ok(_) => return None,
-        Err(_) => {}
+        if !matches!(remote.as_str(), "" | "auto" | "daemon") {
+            // ssh:// and friends are not the local daemon.
+            return None;
+        }
     }
     let state = env::var("NIX_STATE_DIR").unwrap_or_else(|_| "/nix/var/nix".into());
     Some(PathBuf::from(state).join("daemon-socket/socket"))
 }
 
-/// Symlink each link/target pair and register it as a gcroot, over one daemon
-/// connection. Returns false when the daemon is not reachable or refuses,
-/// which leaves the caller to fall back to `nix build --out-link`.
+/// Register every pair as a gcroot, falling back to `nix build --out-link`
+/// when the daemon is unreachable or refuses.
+fn root(daemon: std::thread::JoinHandle<Option<Daemon>>, pairs: &[(PathBuf, PathBuf)]) {
+    if register_gcroots(daemon, pairs) {
+        return;
+    }
+    debug!(
+        "daemon rooting failed; falling back to nix for {} roots",
+        pairs.len()
+    );
+    for (link, target) in pairs {
+        let _ = nix()
+            .args(["build", "--out-link"])
+            .arg(link)
+            .arg(target)
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Symlink each link/target pair and register it as a gcroot over one daemon
+/// connection. Returns false when the daemon is not reachable or refuses.
 /// Nix base32, used for store paths and gcroot names.
 fn nix_base32(data: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
@@ -1147,9 +1113,7 @@ fn register_gcroots(
     };
     for absolute in pending {
         if let Err(err) = daemon.add_indirect_root(&absolute) {
-            if env::var_os("FLAKE_ENV_DEBUG").is_some() {
-                eprintln!("flake-env: gcroot {} failed: {err}", absolute.display());
-            }
+            debug!("gcroot {} failed: {err}", absolute.display());
             return false;
         }
     }
