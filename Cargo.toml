@@ -1,0 +1,16 @@
+[package]
+name = "flake-env"
+version = "0.0.0"
+edition = "2024"
+
+[profile.release]
+strip = "symbols"
+
+[dependencies]
+base64 = "0.23.1"
+flate2 = "1.1.11"
+nix-derivation = "0.6"
+nix-flake-lock = "0.1"
+serde_json = "1.0.157"
+sha1 = "0.10"
+sha2 = "0.11.3"

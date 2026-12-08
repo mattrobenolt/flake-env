@@ -1,0 +1,9 @@
+# flake-env: cached flake devShells for direnv.
+#
+# The binary prints shell code; evaluating it is how direnv receives an
+# environment.
+use_flake() {
+  local script
+  script=$("${FLAKE_ENV_BIN:-flake-env}" "$@") || return 1
+  eval "$script"
+}
