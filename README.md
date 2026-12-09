@@ -1,6 +1,6 @@
 # flake-env
 
-A cached flake devShell for direnv, without the shell script.
+A cached flake devShell for direnv and zirenv, without the shell script.
 
 `use flake` in an `.envrc` needs to turn a flake into an environment. The
 existing integration writes a bash script from `nix print-dev-env` and re-runs
@@ -27,11 +27,42 @@ The remaining cost is `nix print-dev-env` itself.
   the nix daemon socket, in one connection;
 - computes input store paths from `flake.lock`, so `nix flake archive` is only
   called when an input is missing from the store;
-- re-encodes direnv's watch list instead of calling `direnv watch`;
+- re-encodes the watch list in the format the calling shell reads: direnv's
+  base64(zlib(JSON)) blob, or the plain path list of a zirenv that predates
+  the blob. No `direnv` binary is needed on the PATH;
 - caches the environment outside the project, keyed on the contents of the
   files it reads, so a fresh checkout or a deleted `.direnv` costs nothing.
 
 The exported environment is byte-identical to nix-direnv's for the same flake.
+
+## Install
+
+The package installs the shim at `$out/share/flake-env/direnvrc`. Point the
+direnv config directory at it; the shell sources every `lib/*.sh`:
+
+```sh
+ln -s "$(nix build --no-link --print-out-paths .#default)/share/flake-env/direnvrc" \
+  ~/.config/direnv/lib/flake-env.sh
+```
+
+Under home-manager, use the same path as the source of
+`xdg.configFile."direnv/lib/flake-env.sh"`. That replaces
+`programs.direnv.nix-direnv.enable`. The repository does not ship a
+home-manager module yet.
+
+## Command line
+
+```
+usage: flake-env [FLAKE [NIX-ARGS]...]
+
+options:
+  -h, --help     print the help and exit
+  -V, --version  print the version and exit
+```
+
+`FLAKE` defaults to `.`. Extra arguments pass through to
+`nix print-dev-env`. `--help` and `--version` never read the current
+directory.
 
 ## Status
 
