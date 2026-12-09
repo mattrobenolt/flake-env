@@ -1,74 +1,138 @@
 # flake-env
 
-A cached flake devShell for direnv and zirenv, without the shell script.
+`use flake` for direnv and zirenv, without the shell script.
 
-`use flake` in an `.envrc` needs to turn a flake into an environment. The
-existing integration writes a bash script from `nix print-dev-env` and re-runs
-a pile of helpers on every load. flake-env does the same job in one binary and
-removes the process spawns:
+nix-direnv turns a flake into an environment with 600 lines of bash and a dozen
+processes per load. flake-env does the same job in one binary. It caches the
+script that `nix print-dev-env` prints, checks that cache against the files
+that decide staleness, and returns the environment to the shell. The exported
+environment is byte-identical to nix-direnv's.
+
+## Numbers
+
+Linux aarch64, direnv 2.38.2, means ± σ from `just bench`:
+
+| case | nix-direnv 3.2.0 | flake-env |
+| --- | ---: | ---: |
+| cache hit | 49.9 ± 0.6 ms | 24.5 ± 0.3 ms |
+| `.direnv` deleted | 257.4 ± 0.5 ms | 25.6 ± 0.7 ms |
+| flake never evaluated here | 259.2 ± 0.2 ms | 92.0 ± 1.5 ms |
+| direnv alone, no flake | 18.2 ± 0.5 ms | 17.7 ± 0.6 ms |
+
+macOS arm64, one laptop run:
 
 | case | nix-direnv | flake-env |
 | --- | ---: | ---: |
-| cache hit | 49.9 ms | 24.5 ms |
-| `.direnv` deleted | 257.4 ms | 25.6 ms |
-| never evaluated here | 259.2 ms | 92.0 ms |
-| direnv alone | 18.2 ms | 17.7 ms |
+| cache hit | 286 ms | 156 ms |
+| `.direnv` deleted | 1106 ms | 135 ms |
+| flake never evaluated here | 1066 ms | 394 ms |
 
-Measured on aarch64 Linux with `just bench`; see [bench/RESULTS.md](bench/RESULTS.md).
-The remaining cost is `nix print-dev-env` itself.
+The last row of each table is the cost of an environment that the machine has
+never evaluated. About 64 ms of it is nix evaluation. `nix print-dev-env` stays
+a process, and it sets that floor.
 
-## What it does
+Under zirenv the same fixture activates in 9 ms, against 22 ms through direnv.
+zirenv removes the process spawn and the JSON round trip from the outer layer;
+flake-env removes the nix work. zirenv's built-in `use_flake` caches nothing, so
+it runs `print-dev-env` on every activation and takes 95 ms here.
 
-`use flake` becomes a thin shim that evaluates the binary's output. The binary:
+`just bench` builds both implementations, runs the harness, and writes the
+tables to `target/bench/results/`. `bench/RESULTS.md` records a full run.
 
-- checks the cached environment against the files that decide staleness;
-- evaluates the flake with `nix print-dev-env` when the cache is cold;
-- registers the environment and its inputs as garbage-collection roots over
-  the nix daemon socket, in one connection;
-- computes input store paths from `flake.lock`, so `nix flake archive` is only
-  called when an input is missing from the store;
-- re-encodes the watch list in the format the calling shell reads: direnv's
-  base64(zlib(JSON)) blob, or the plain path list of a zirenv that predates
-  the blob. No `direnv` binary is needed on the PATH;
-- caches the environment outside the project, keyed on the contents of the
-  files it reads, so a fresh checkout or a deleted `.direnv` costs nothing.
+## How it works
 
-The exported environment is byte-identical to nix-direnv's for the same flake.
+### Hot path
+
+The `.envrc` calls `use flake`, the shim evaluates the shell code that the
+binary prints, and direnv applies the result. On a cache hit the binary:
+
+- compares the mtime of `flake.nix`, `flake.lock`, `devshell.toml`, the
+  `.envrc` and the direnvrc files against the cached environment;
+- returns the cached environment, with the project path rewritten for this
+  checkout;
+- re-encodes the watch list that direnv reads.
+
+No nix process runs. The binary calls no `direnv` binary either, so a
+zirenv-only machine works.
+
+### Cold path
+
+On a miss the binary runs `nix print-dev-env --profile`, stores the script, and
+registers the environment and its inputs as garbage-collection roots through the
+nix daemon socket. One connection carries every root (`AddIndirectRoot`).
+nix-direnv spends one `nix build --out-link` process per root.
+
+`flake.lock` carries the NAR hash of each input, so the binary computes the
+store path of each input itself. `nix flake archive` runs only when an input is
+missing from the store.
+
+### Shared cache
+
+The environment is also cached outside the project, in
+`$XDG_CACHE_HOME/flake-env`, keyed on the contents of the files above. A new
+checkout, or a deleted `.direnv`, restores from that cache with no nix work. The
+project path appears in the cached environment (`out`, `NIX_LDFLAGS`), so the
+cache holds a placeholder and restores the current path. Entries older than 30
+days are removed as new ones are written. `FLAKE_ENV_NO_CACHE=1` skips the
+cache.
 
 ## Install
 
-The package installs the shim at `$out/share/flake-env/direnvrc`. Point the
-direnv config directory at it; the shell sources every `lib/*.sh`:
+Nix with flakes, and direnv or zirenv:
 
 ```sh
-ln -s "$(nix build --no-link --print-out-paths .#default)/share/flake-env/direnvrc" \
-  ~/.config/direnv/lib/flake-env.sh
+nix profile add github:mattrobenolt/flake-env
+ln -s ~/.nix-profile/share/flake-env/direnvrc ~/.config/direnv/lib/flake-env.sh
 ```
 
-Under home-manager, use the same path as the source of
-`xdg.configFile."direnv/lib/flake-env.sh"`. That replaces
-`programs.direnv.nix-direnv.enable`. The repository does not ship a
-home-manager module yet.
+The shim calls the binary at its store path, so it needs no PATH entry. direnv
+and zirenv both load every `.sh` file in `direnv/lib`, and this file replaces
+their built-in `use flake`. Projects then work as they always did:
+
+```sh
+cd my-project
+echo 'use flake' > .envrc
+direnv allow
+```
+
+Under home-manager, add the flake as an input and set:
+
+```nix
+programs.direnv.enable = true;
+programs.direnv.nix-direnv.enable = false;
+xdg.configFile."direnv/lib/flake-env.sh".source =
+  "${inputs.flake-env.packages.${pkgs.stdenv.hostPlatform.system}.default}/share/flake-env/direnvrc";
+```
+
+The repository does not ship a home-manager module yet.
 
 ## Command line
 
 ```
 usage: flake-env [FLAKE [NIX-ARGS]...]
 
+Evaluate FLAKE (default `.`) and print the shell code that direnv or zirenv
+evals to activate its devShell. Extra arguments are passed to
+`nix print-dev-env`.
+
 options:
-  -h, --help     print the help and exit
+  -h, --help     print this help and exit
   -V, --version  print the version and exit
 ```
 
-`FLAKE` defaults to `.`. Extra arguments pass through to
-`nix print-dev-env`. `--help` and `--version` never read the current
-directory.
+`--help` and `--version` never read the current directory, so they work where
+there is no flake.
 
-## Status
+## What is not there
 
-Flake-only. `use nix` (shell.nix) is not implemented, and neither is the
-home-manager module that would replace `programs.direnv.nix-direnv`. Both are
-next.
+- `use nix` (`shell.nix`). Flakes only.
+- A home-manager module.
+- Shells other than bash. The shim is a bash function, and direnv calls it from
+  the `.envrc`, so the limit is the same as nix-direnv's.
+- A cache key that follows imported files. The check reads `flake.nix`,
+  `flake.lock`, `devshell.toml`, `.envrc` and the direnvrcs. That is the same
+  set nix-direnv watches. A file that the flake imports and no one watches is
+  invisible to both.
 
 ## Development
 
@@ -81,4 +145,13 @@ just build   # debug build
 ```
 
 `bench/` holds the harness, a fixture flake, and the vendored nix-direnv
-baseline it compares against.
+baseline.
+
+`FLAKE_ENV_DEBUG=1` prints daemon and cache diagnostics to stderr.
+`FLAKE_ENV_TIMING=1` prints phase timings. `FLAKE_ENV_NO_CACHE=1` skips the
+shared cache.
+
+## License
+
+MIT. `bench/impl/nix-direnv/direnvrc` is nix-direnv 3.2.0, also MIT, vendored as
+the benchmark baseline.
