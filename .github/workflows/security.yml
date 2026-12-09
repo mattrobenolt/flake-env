@@ -44,4 +44,8 @@ jobs:
         with:
           use-flakehub: false # GHA cache only; no FlakeHub account or OIDC
       - name: verify action pinning
+        env:
+          # --verify resolves each tag through the GitHub API. Without a token
+          # that is the anonymous 60/hour limit shared by the runner pool.
+          GITHUB_TOKEN: ${{ github.token }}
         run: nix develop -c pinact run --check --verify --min-age 3
