@@ -33,7 +33,10 @@
         {
           packages.default = pkgs.rustPlatform.buildRustPackage {
             pname = "flake-env";
-            version = "0.0.0";
+            # Flake inputs are pinned by revision, so the revision is the
+            # version. Tagging would add a second name for the same thing.
+            version = inputs.self.shortRev or "dirty";
+            FLAKE_ENV_VERSION = inputs.self.shortRev or "dirty";
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter =

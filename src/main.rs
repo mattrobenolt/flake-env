@@ -159,7 +159,12 @@ fn run() -> Result<String, Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let expr = match invocation(&args)? {
         Invocation::Help => return Ok(USAGE.to_owned()),
-        Invocation::Version => return Ok(format!("flake-env {}\n", env!("CARGO_PKG_VERSION"))),
+        // The nix package injects the flake revision; a local `cargo build`
+        // falls back to the crate version.
+        Invocation::Version => {
+            let version = option_env!("FLAKE_ENV_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+            return Ok(format!("flake-env {version}\n"));
+        }
         Invocation::Build { expr } => expr,
     };
     let expr = expr.as_str();
