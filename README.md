@@ -123,6 +123,10 @@ options:
 `--help` and `--version` never read the current directory, so they work where
 there is no flake.
 
+`--version` prints the flake revision the binary was built from, for example
+`flake-env e9d5902`. A flake input pins a revision, so a tag would name the same
+thing twice. A build from a dirty tree prints `dirty`.
+
 ## What is not there
 
 - `use nix` (`shell.nix`). Flakes only.
