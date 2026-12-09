@@ -5,11 +5,14 @@
 //! here: the profile hash, the mtime scan, the reload helper, the watch blob,
 //! gcroot registration and the environment cache.
 //!
+//! The watch list is re-encoded in the format the calling tool expects: direnv's
+//! base64(zlib(JSON)) blob, or zirenv's plain path list. Nothing here needs a
+//! `direnv` binary to run.
+//!
 //! Processes remain only where nix is required: `nix print-dev-env` for an
 //! environment that is not cached, `nix flake archive` when an input is
 //! missing from the store, and `nix build --out-link` if the daemon refuses a
-//! root. `direnv watch` is a fallback for a watch list this code cannot
-//! decode.
+//! root.
 
 use std::env;
 use std::error::Error;
@@ -55,6 +58,39 @@ const RESTORED: [&str; 6] = [
     "TEMPDIR",
     "terminfo",
 ];
+
+const USAGE: &str = "\
+usage: flake-env [FLAKE [NIX-ARGS]...]
+
+Evaluate FLAKE (default `.`) and print the shell code that direnv or zirenv
+evals to activate its devShell. Extra arguments are passed to
+`nix print-dev-env`.
+
+options:
+  -h, --help     print this help and exit
+  -V, --version  print the version and exit
+";
+
+/// What the command line asked for. Anything that is not a flag selects the
+/// flake, so `flake-env --help` never looks at the current directory.
+#[derive(Debug, PartialEq, Eq)]
+enum Invocation {
+    Help,
+    Version,
+    Build { expr: String },
+}
+
+fn invocation(args: &[String]) -> Result<Invocation, String> {
+    match args.first().map(String::as_str) {
+        None => Ok(Invocation::Build { expr: ".".into() }),
+        Some("-h" | "--help") => Ok(Invocation::Help),
+        Some("-V" | "--version") => Ok(Invocation::Version),
+        Some(option) if option.starts_with('-') => {
+            Err(format!("unknown option `{option}` (try --help)"))
+        }
+        Some(expr) => Ok(Invocation::Build { expr: expr.into() }),
+    }
+}
 
 /// Merge the devShell's `XDG_DATA_DIRS` with the one that was there before,
 /// deduplicated. Generated instead of computed because the new value only
@@ -121,7 +157,12 @@ fn main() -> ExitCode {
 
 fn run() -> Result<String, Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
-    let expr = args.first().map(String::as_str).unwrap_or(".");
+    let expr = match invocation(&args)? {
+        Invocation::Help => return Ok(USAGE.to_owned()),
+        Invocation::Version => return Ok(format!("flake-env {}\n", env!("CARGO_PKG_VERSION"))),
+        Invocation::Build { expr } => expr,
+    };
+    let expr = expr.as_str();
 
     let flake_uri = expr.split('#').next().unwrap_or(expr);
     let flake_dir = PathBuf::from(flake_uri.strip_prefix("path:").unwrap_or(flake_uri));
@@ -168,15 +209,15 @@ fn run() -> Result<String, Box<dyn Error>> {
         }
     };
 
-    // Register the watches direnv uses to decide that this environment is
+    // Register the watches the shell uses to decide that this environment is
     // stale. After the rebuild, not before: the rc file is one of the watches
     // and rewriting it would immediately mark the environment stale again.
-    // Compressing the blob here avoids a `direnv watch` process on every load;
-    // the fork remains as a fallback.
-    let mut out = match watch_entries(&watched, &rc) {
-        Some(blob) => format!("export DIRENV_WATCHES={}\n", shell_quote(&blob)),
-        None => direnv_watch(&watched, &rc)?,
-    };
+    // Encoding it here avoids a `direnv watch` process on every load and, on a
+    // zirenv-only machine, avoids needing a `direnv` binary at all.
+    let mut out = String::new();
+    if let Some(value) = watch_entries(&watched, &rc) {
+        out.push_str(&format!("export DIRENV_WATCHES={}\n", shell_quote(&value)));
+    }
     t.mark("watch");
     out.push_str(&import_script(&rc, &dir)?);
     t.mark("import+emit");
@@ -488,59 +529,136 @@ fn input_store_paths(lock_path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     Ok(paths)
 }
 
-/// direnv stores its watch list as base64(zlib(JSON)) in `DIRENV_WATCHES`.
-/// Reproducing it costs microseconds; asking direnv costs a process.
+/// Which encoding the calling tool reads out of `DIRENV_WATCHES`.
+///
+/// direnv carries base64(zlib(JSON)); zirenv before its blob change carried a
+/// plain path list, one per line, and normalised it after the rc exited. zirenv
+/// now emits the blob too, so the inherited value is the only thing that says
+/// which encoding this shell will read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchFormat {
+    Direnv,
+    Zirenv,
+}
+
+/// The inherited value decides: a blob that inflates is direnv's (and the
+/// zirenv that adopted the same encoding); a path list is zirenv's older text
+/// list; an absent value means nothing has encoded one yet, so emit the blob
+/// both current tools read.
+fn sniff_watch_format(raw: &str) -> WatchFormat {
+    if decode_direnv_watches(raw).is_some() {
+        return WatchFormat::Direnv;
+    }
+    if raw
+        .lines()
+        .any(|line| line.contains('/') || line.contains('.'))
+    {
+        WatchFormat::Zirenv
+    } else {
+        WatchFormat::Direnv
+    }
+}
+
+/// direnv's list: base64(zlib(JSON array of {path, modtime, exists})).
+fn decode_direnv_watches(raw: &str) -> Option<Vec<serde_json::Value>> {
+    let compressed = URL_SAFE.decode(raw).ok()?;
+    let mut json = Vec::new();
+    ZlibDecoder::new(&compressed[..])
+        .read_to_end(&mut json)
+        .ok()?;
+    serde_json::from_slice(&json).ok()
+}
+
+/// zirenv's list: one path per line, with an optional `+` or `-` marker for
+/// whether the file existed when the list was rendered.
+fn parse_zirenv_watches(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|line| line.strip_prefix(['+', '-']).unwrap_or(line))
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn render_zirenv_watches(paths: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for path in paths {
+        out.push_str(&path.to_string_lossy());
+        out.push('\n');
+    }
+    out
+}
+
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+/// The watch list in the encoding the calling shell reads. A direnv blob that
+/// will not inflate is dropped rather than forced through `direnv watch`: the
+/// environment still applies, and the next load rebuilds the list.
 fn watch_entries(files: &[PathBuf], rc: &Path) -> Option<String> {
-    let mut entries: Vec<serde_json::Value> = match env::var("DIRENV_WATCHES") {
-        Ok(raw) if !raw.is_empty() => {
-            let compressed = URL_SAFE
-                .decode(&raw)
-                .inspect_err(|err| debug!("watch decode base64: {err}"))
-                .ok()?;
-            let mut json = Vec::new();
-            if let Err(err) = ZlibDecoder::new(&compressed[..]).read_to_end(&mut json) {
-                debug!("watch decode zlib: {err}");
-                return None;
-            }
-            match serde_json::from_slice(&json) {
-                Ok(entries) => entries,
-                Err(err) => {
-                    debug!("watch decode json: {err}");
-                    return None;
-                }
-            }
-        }
-        _ => Vec::new(),
+    let inherited = env::var("DIRENV_WATCHES")
+        .ok()
+        .filter(|raw| !raw.is_empty());
+    let format = match &inherited {
+        Some(raw) => sniff_watch_format(raw),
+        None => WatchFormat::Direnv,
     };
 
-    for file in files.iter().chain(std::iter::once(&rc.to_path_buf())) {
-        let path = absolute_lexical(file);
-        let (modtime, exists) = match fs::metadata(&path) {
-            Ok(meta) => match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
-                Ok(since) => (since.as_secs(), true),
-                Err(_) => (0, true),
-            },
-            Err(_) => (0, false),
-        };
-        let entry = serde_json::json!({
-            "path": path.to_string_lossy(),
-            "modtime": modtime,
-            "exists": exists,
-        });
-        match entries
-            .iter_mut()
-            .find(|existing| existing["path"] == entry["path"])
-        {
-            Some(existing) => *existing = entry,
-            None => entries.push(entry),
+    let mut targets: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+    targets.push(rc);
+    match format {
+        WatchFormat::Direnv => {
+            let decoded = inherited.as_deref().and_then(decode_direnv_watches);
+            let mut entries = decoded.unwrap_or_default();
+
+            for file in targets {
+                let path = absolute_lexical(file);
+                let (modtime, exists) = match fs::metadata(&path) {
+                    Ok(meta) => match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+                        Ok(since) => (since.as_secs(), true),
+                        Err(_) => (0, true),
+                    },
+                    Err(_) => (0, false),
+                };
+                let entry = serde_json::json!({
+                    "path": path.to_string_lossy(),
+                    "modtime": modtime,
+                    "exists": exists,
+                });
+                match entries
+                    .iter_mut()
+                    .find(|existing| existing["path"] == entry["path"])
+                {
+                    Some(existing) => *existing = entry,
+                    None => entries.push(entry),
+                }
+            }
+
+            let json = serde_json::to_vec(&entries).ok()?;
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&json).ok()?;
+            let compressed = encoder.finish().ok()?;
+            Some(URL_SAFE.encode(compressed))
+        }
+        WatchFormat::Zirenv => {
+            let mut paths = Vec::new();
+            // sniff_watch_format only returns Zirenv for a value that is not a
+            // blob, so the list is safe to read as paths.
+            for path in inherited
+                .as_deref()
+                .map(parse_zirenv_watches)
+                .unwrap_or_default()
+            {
+                push_unique(&mut paths, absolute_lexical(Path::new(&path)));
+            }
+            for file in targets {
+                push_unique(&mut paths, absolute_lexical(file));
+            }
+            Some(render_zirenv_watches(&paths))
         }
     }
-
-    let json = serde_json::to_vec(&entries).ok()?;
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&json).ok()?;
-    let compressed = encoder.finish().ok()?;
-    Some(URL_SAFE.encode(compressed))
 }
 
 /// Resolve a possibly relative path without touching the filesystem, so it
@@ -563,21 +681,6 @@ fn absolute_lexical(path: &Path) -> PathBuf {
         }
     }
     out
-}
-
-fn direnv_watch(files: &[PathBuf], rc: &Path) -> Result<String, Box<dyn Error>> {
-    let direnv = env::var("direnv").unwrap_or_else(|_| "direnv".into());
-    let output = Command::new(direnv)
-        .arg("watch")
-        .arg("bash")
-        .args(files)
-        .arg(rc)
-        .stderr(Stdio::null())
-        .output()?;
-    if !output.status.success() {
-        return Err("direnv watch failed".into());
-    }
-    Ok(String::from_utf8(output.stdout)?)
 }
 
 fn import_script(rc: &Path, dir: &Path) -> Result<String, Box<dyn Error>> {
@@ -1162,5 +1265,55 @@ mod tests {
         let stored = placeholder_project(text, cwd);
         assert!(!stored.contains("/tmp/project"));
         assert_eq!(restore_project(&stored, cwd), text);
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn help_and_version_do_not_select_a_flake() {
+        assert_eq!(invocation(&args(&["--help"])), Ok(Invocation::Help));
+        assert_eq!(invocation(&args(&["-h"])), Ok(Invocation::Help));
+        assert_eq!(invocation(&args(&["--version"])), Ok(Invocation::Version));
+        assert_eq!(invocation(&args(&["-V"])), Ok(Invocation::Version));
+        assert!(invocation(&args(&["--nope"])).is_err());
+        assert_eq!(
+            invocation(&args(&[".#devShell"])),
+            Ok(Invocation::Build {
+                expr: ".#devShell".into()
+            })
+        );
+        assert_eq!(
+            invocation(&args(&[])),
+            Ok(Invocation::Build { expr: ".".into() })
+        );
+    }
+
+    #[test]
+    fn zirenv_watch_lists_parse_and_render() {
+        let parsed = parse_zirenv_watches("+/a/.envrc\n-/b/flake.nix\n\n/a/bare\n");
+        assert_eq!(parsed, ["/a/.envrc", "/b/flake.nix", "/a/bare"]);
+
+        let paths = [PathBuf::from("/a"), PathBuf::from("/b")];
+        assert_eq!(render_zirenv_watches(&paths), "/a\n/b\n");
+    }
+
+    #[test]
+    fn watch_format_follows_the_value() {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(br#"[{"path":"/a","modtime":1,"exists":true}]"#)
+            .unwrap();
+        let blob = URL_SAFE.encode(encoder.finish().unwrap());
+        assert_eq!(sniff_watch_format(&blob), WatchFormat::Direnv);
+        assert!(decode_direnv_watches(&blob).is_some());
+
+        let list = "+/a/.envrc\n+/a/flake.nix\n";
+        assert_eq!(sniff_watch_format(list), WatchFormat::Zirenv);
+        assert!(decode_direnv_watches(list).is_none());
+
+        // One relative path is legal base64, but it does not inflate.
+        assert_eq!(sniff_watch_format("flake.nix"), WatchFormat::Zirenv);
     }
 }
