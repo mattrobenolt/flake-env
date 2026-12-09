@@ -35,6 +35,17 @@ jobs:
         run: nix develop -c just ci
       - name: build
         run: nix build .#default
+      - name: record output path
+        if: github.event_name == 'push'
+        id: outputs
+        run: echo "paths=$(nix path-info .#default)" >> "$GITHUB_OUTPUT"
+      - name: push to cachix
+        if: github.event_name == 'push'
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: mattrobenolt
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          pathsToPush: ${{ steps.outputs.outputs.paths }}
 
   macos:
     runs-on: macos-15
@@ -57,3 +68,14 @@ jobs:
         run: nix develop -c just ci
       - name: build
         run: nix build .#default
+      - name: record output path
+        if: github.event_name == 'push'
+        id: outputs
+        run: echo "paths=$(nix path-info .#default)" >> "$GITHUB_OUTPUT"
+      - name: push to cachix
+        if: github.event_name == 'push'
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: mattrobenolt
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          pathsToPush: ${{ steps.outputs.outputs.paths }}
