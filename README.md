@@ -1,6 +1,7 @@
 # flake-env
 
-`use flake` for direnv and zirenv, without the shell script.
+`use flake` for direnv and [zirenv](https://github.com/mattrobenolt/zirenv),
+without the shell script.
 
 nix-direnv turns a flake into an environment with 600 lines of bash and a dozen
 processes per load. flake-env does the same job in one binary. It caches the
@@ -78,7 +79,8 @@ cache.
 
 ## Install
 
-Nix with flakes, and direnv or zirenv:
+Nix with flakes, and direnv or
+[zirenv](https://github.com/mattrobenolt/zirenv):
 
 ```sh
 nix profile add github:mattrobenolt/flake-env
