@@ -278,18 +278,16 @@ fn renew(
     t: &mut Timings,
 ) -> Result<Option<Renewed>, Box<dyn Error>> {
     let tmp = dir.join(format!("flake-tmp-profile.{}", std::process::id()));
-    let log_path = dir.join("nix-output.log");
 
     // Opening a daemon connection costs ~14ms of store setup. Start it before
     // the evaluation so it overlaps with it.
     let daemon = std::thread::spawn(Daemon::connect);
 
-    let log = fs::File::create(&log_path)?;
     let output = nix()
         .args(["print-dev-env", "--profile"])
         .arg(&tmp)
         .args(args)
-        .stderr(Stdio::from(log))
+        .stderr(Stdio::inherit())
         .output()?;
 
     t.mark("print-dev-env");
@@ -297,13 +295,10 @@ fn renew(
         let _ = fs::remove_file(&tmp);
         // A broken flake should not take the working environment with it.
         if rc.exists() {
-            eprintln!(
-                "flake-env: devShell evaluation failed, keeping the previous environment (see {})",
-                log_path.display()
-            );
+            eprintln!("flake-env: devShell evaluation failed, keeping the previous environment");
             return Ok(None);
         }
-        return Err(format!("nix print-dev-env failed; see {}", log_path.display()).into());
+        return Err("nix print-dev-env failed".into());
     }
 
     let text = format!(
@@ -462,8 +457,7 @@ fn archive_command(target: &str) -> Command {
         "--no-write-lock-file",
         "--",
         target,
-    ])
-    .stderr(Stdio::null());
+    ]);
     cmd
 }
 
@@ -1137,7 +1131,6 @@ fn root(daemon: std::thread::JoinHandle<Option<Daemon>>, pairs: &[(PathBuf, Path
             .args(["build", "--out-link"])
             .arg(link)
             .arg(target)
-            .stderr(Stdio::null())
             .status()
         {
             Ok(status) if status.success() => {}
