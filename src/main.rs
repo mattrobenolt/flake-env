@@ -14,10 +14,12 @@
 //! missing from the store, and `nix build --out-link` if the daemon refuses a
 //! root.
 
+use std::collections::HashMap;
 use std::env;
 use std::error::Error;
 use std::fmt::Write;
 use std::fs;
+use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -181,31 +183,43 @@ fn run() -> Result<String, Box<dyn Error>> {
     let hash = sha1_hex(format!("{expr}\n").as_bytes());
     let profile = dir.join(format!("flake-profile-{hash}"));
     let rc = dir.join(format!("flake-profile-{hash}.rc"));
+    let sidecar = dir.join(format!("flake-profile-{hash}.watch"));
 
-    let mut watched = vec![
+    // A flake path is relative to the invocation; use absolute paths so the
+    // cache key can name files inside the flake by their relative path.
+    let flake_abs = absolute_lexical(&flake_dir);
+    let mut fixed = vec![
         PathBuf::from(env::var("HOME").unwrap_or_default()).join(".direnvrc"),
         PathBuf::from(env::var("HOME").unwrap_or_default()).join(".config/direnv/direnvrc"),
     ];
-    if flake_dir.is_dir() {
+    if flake_abs.is_dir() {
         for name in ["flake.nix", "flake.lock", "devshell.toml"] {
-            watched.push(flake_dir.join(name));
+            fixed.push(flake_abs.join(name));
         }
     }
+    fixed.sort();
+    fixed.dedup();
 
-    let fresh = !force_reload() && is_fresh(&rc, &profile, &watched);
+    // The imported files come from the last evaluation. Without the sidecar (a
+    // fresh checkout, or a layout directory someone deleted) the fixed list
+    // still names the inputs, and the value cache validates the rest.
+    let watched = merge_watch(&fixed, &read_watch_list(&sidecar));
+    let have_sidecar = sidecar.is_file();
+
+    let fresh = !force_reload() && have_sidecar && is_fresh(&rc, &profile, &watched);
     let rc = if fresh {
         rc
-    } else if restore_cached(expr, &watched, &dir, &profile, &rc) {
+    } else if restore_cached(expr, &fixed, &flake_abs, &dir, &profile, &rc, &sidecar) {
         // Same flake contents seen before, in this project or elsewhere. The
         // environment is already in the store, so nix has nothing to add.
         t.mark("cache hit");
         rc
     } else {
-        let out = renew(&dir, &profile, &rc, &args, &flake_dir, flake_uri, &mut t);
+        let out = renew(&dir, &profile, &rc, &args, &flake_abs, flake_uri, &mut t);
         t.mark("renew");
         match out? {
             Some(renewed) => {
-                store_cached(expr, &watched, &renewed);
+                store_cached(expr, &fixed, &flake_abs, &renewed);
                 renewed.rc
             }
             // Evaluation failed and the previous environment is in use. Do not
@@ -213,6 +227,10 @@ fn run() -> Result<String, Box<dyn Error>> {
             None => rc,
         }
     };
+
+    // A renew and a restore both write the sidecar; re-read it for the watch
+    // blob so the shell sees the same imported files the next check uses.
+    let watched = merge_watch(&fixed, &read_watch_list(&sidecar));
 
     // Register the watches the shell uses to decide that this environment is
     // stale. After the rebuild, not before: the rc file is one of the watches
@@ -271,6 +289,8 @@ struct Renewed {
     text: String,
     env_path: PathBuf,
     inputs: Vec<PathBuf>,
+    /// Files the evaluation parsed, mapped back to the flake's worktree.
+    watch: Vec<PathBuf>,
 }
 
 fn renew(
@@ -288,12 +308,34 @@ fn renew(
     // the evaluation so it overlaps with it.
     let daemon = std::thread::spawn(Daemon::connect);
 
-    let output = nix()
-        .args(["print-dev-env", "--profile"])
-        .arg(&tmp)
-        .args(args)
-        .stderr(Stdio::inherit())
-        .output()?;
+    let output = {
+        let mut child = nix()
+            .args(["print-dev-env", "-v", "--profile"])
+            .arg(&tmp)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stderr = child.stderr.take().expect("piped stderr");
+        let trace = std::thread::spawn(move || {
+            let mut files = Vec::new();
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(path) = line
+                    .strip_prefix("evaluating file '")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                {
+                    files.push(PathBuf::from(path));
+                } else {
+                    // Keep warnings and build progress; drop the file trace.
+                    eprintln!("{line}");
+                }
+            }
+            files
+        });
+        let output = child.wait_with_output()?;
+        (output, trace.join().unwrap_or_default())
+    };
+    let (output, trace) = output;
 
     t.mark("print-dev-env");
     if !output.status.success() {
@@ -306,6 +348,27 @@ fn renew(
         return Err("nix print-dev-env failed".into());
     }
 
+    let watch = trace_watch_files(&trace, flake_dir);
+    // With a warm Nix evaluation cache, Nix can answer the flake without
+    // re-parsing everything it imports, so the trace may name only `flake.nix`.
+    // A small scan fills the gap; a tree too large to scan keeps the trace.
+    let fixed_names = ["flake.nix", "flake.lock", "devshell.toml"];
+    let only_fixed = watch.iter().all(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| fixed_names.contains(&name))
+    });
+    let watch = if only_fixed {
+        let scanned = scan_nix_files(flake_dir, 64);
+        if scanned.is_empty() {
+            watch
+        } else {
+            merge_watch(&scanned, &watch)
+        }
+    } else {
+        watch
+    };
+
     let text = format!(
         "{}\n",
         pin_build_top(
@@ -315,6 +378,7 @@ fn renew(
     );
     clean_gcroots(dir)?;
     fs::write(rc, &text)?;
+    write_watch_list(&rc.with_extension("watch"), &watch)?;
     t.mark("write rc");
 
     // `--profile` leaves a chain of relative links; the root has to point at
@@ -338,7 +402,100 @@ fn renew(
         text,
         env_path,
         inputs,
+        watch,
     }))
+}
+
+/// A bounded recursive scan for `.nix` files, used only when the `-v` trace
+/// cannot name the imports. Returns empty when the tree exceeds `cap`, so a
+/// large repository does not put hundreds of paths in the watch list.
+fn scan_nix_files(root: &Path, cap: usize) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, cap: usize) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if matches!(
+                name.as_ref(),
+                ".git" | ".direnv" | "target" | "node_modules" | "result"
+            ) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                if !walk(&path, out, cap) {
+                    return false;
+                }
+            } else if file_type.is_file()
+                && path.extension().and_then(|ext| ext.to_str()) == Some("nix")
+            {
+                if out.len() >= cap {
+                    return false;
+                }
+                out.push(path);
+            }
+        }
+        true
+    }
+
+    let mut out = Vec::new();
+    if !walk(root, &mut out, cap) {
+        return Vec::new();
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Map the files Nix parsed back to the flake's worktree. `-v` names the
+/// source root's copy in the store when the tree is clean; the copy's
+/// `flake.nix` gives it away.
+fn trace_watch_files(trace: &[PathBuf], flake_dir: &Path) -> Vec<PathBuf> {
+    let flake_dir = fs::canonicalize(flake_dir).unwrap_or_else(|_| absolute_lexical(flake_dir));
+    let root_flake = fs::read(flake_dir.join("flake.nix")).ok();
+    let mut roots: HashMap<PathBuf, bool> = HashMap::new();
+    let mut out = Vec::new();
+    for path in trace {
+        let path = fs::canonicalize(path).unwrap_or_else(|_| absolute_lexical(path));
+        if let Ok(relative) = path.strip_prefix(&flake_dir) {
+            if relative.extension().and_then(|ext| ext.to_str()) == Some("nix") {
+                out.push(path);
+            }
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix("/nix/store") else {
+            continue;
+        };
+        let mut components = relative.components();
+        let Some(root_name) = components.next() else {
+            continue;
+        };
+        let root = Path::new("/nix/store").join(root_name);
+        let relative: PathBuf = components.collect();
+        if relative.extension().and_then(|ext| ext.to_str()) != Some("nix") {
+            continue;
+        }
+        let is_root = *roots.entry(root.clone()).or_insert_with(|| {
+            let Some(root_flake) = root_flake.as_deref() else {
+                return false;
+            };
+            fs::read(root.join("flake.nix"))
+                .map(|copy| copy == root_flake)
+                .unwrap_or(false)
+        });
+        if is_root {
+            out.push(flake_dir.join(relative));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out.retain(|path| path.is_file());
+    out
 }
 
 /// Replace the scratch-directory line so the cached environment no longer
@@ -781,7 +938,88 @@ fn shell_quote(value: &str) -> String {
 // same files that decide staleness also decide the answer, so their contents
 // are the key and the result can live outside the project.
 
-const CACHE_FORMAT: &str = "flake-env-env-v2";
+const CACHE_FORMAT: &str = "flake-env-env-v5";
+
+/// The fixed files plus the files the last evaluation imported, without
+/// duplicates, in a stable order for the cache key and the watch blob.
+fn merge_watch(fixed: &[PathBuf], imported: &[PathBuf]) -> Vec<PathBuf> {
+    let mut all = fixed.to_vec();
+    all.extend(imported.iter().cloned());
+    all.sort();
+    all.dedup();
+    all
+}
+
+fn read_watch_list(path: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .filter(|line| !line.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_watch_list(path: &Path, watched: &[PathBuf]) -> std::io::Result<()> {
+    let mut text = String::new();
+    for file in watched {
+        text.push_str(&file.to_string_lossy());
+        text.push('\n');
+    }
+    fs::write(path, text)
+}
+
+/// Strings that mean a comment or layout edit can still change the answer, or
+/// that reach data the parser cannot see. A watched `.nix` file that mentions
+/// one falls back to hashing its bytes.
+const SEMANTIC_HAZARDS: &[&str] = &[
+    "self",
+    "lastModified",
+    "dirtyRev",
+    "__curPos",
+    "unsafeGetAttrPos",
+    "readFile",
+    "readDir",
+    "pathExists",
+    "filterSource",
+    "fetchTree",
+    "fetchGit",
+    "fetchTarball",
+    "fetchurl",
+    "./.",
+];
+
+/// Hash the parsed form of a Nix file: token kinds and text, without comments
+/// or whitespace. Two files that differ only in comments or layout produce the
+/// same hash, so the shared cache can answer an edit that Nix would re-evaluate
+/// because the flake source hash changed.
+fn semantic_hash(bytes: &[u8]) -> Option<[u8; 32]> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if SEMANTIC_HAZARDS.iter().any(|hazard| text.contains(hazard)) {
+        return None;
+    }
+    let root = rnix::Root::parse(text);
+    if !root.errors().is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"rnix-tokens-v1");
+    for element in root.syntax().descendants_with_tokens() {
+        let Some(token) = element.into_token() else {
+            continue;
+        };
+        let kind = token.kind();
+        if kind.is_trivia() {
+            continue;
+        }
+        hasher.update((kind as u16).to_le_bytes());
+        let text = token.text();
+        hasher.update((text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+    }
+    Some(hasher.finalize().into())
+}
 
 /// Stands in for the project directory inside a cached rc, so one entry
 /// serves every checkout with the same flake contents.
@@ -819,7 +1057,7 @@ fn cache_root() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".cache/flake-env"))
 }
 
-fn cache_key(expr: &str, watched: &[PathBuf]) -> Option<String> {
+fn cache_key(expr: &str, watched: &[PathBuf], flake_dir: &Path) -> Option<String> {
     let system = nix_system()?;
     let mut hasher = Sha256::new();
     hasher.update(CACHE_FORMAT.as_bytes());
@@ -829,17 +1067,37 @@ fn cache_key(expr: &str, watched: &[PathBuf]) -> Option<String> {
     hasher.update(system.as_bytes());
     for file in watched {
         hasher.update([0u8]);
-        // The file name identifies the role; the directory must not matter,
-        // or every checkout of the same project would get its own entry.
+        // Inside the flake, the path relative to its root identifies the file
+        // and survives a different checkout. Outside it, the name is the role.
         let name = file
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
+            .strip_prefix(flake_dir)
+            .ok()
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map(|relative| relative.to_string_lossy().into_owned())
+            .or_else(|| {
+                file.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
             .unwrap_or_default();
         hasher.update(name.as_bytes());
         match fs::read(file) {
             Ok(bytes) => {
-                hasher.update([1u8]);
-                hasher.update(&bytes);
+                let semantic = file
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext == "nix")
+                    .then(|| semantic_hash(&bytes))
+                    .flatten();
+                match semantic {
+                    Some(digest) => {
+                        hasher.update([3u8]);
+                        hasher.update(digest);
+                    }
+                    None => {
+                        hasher.update([1u8]);
+                        hasher.update(&bytes);
+                    }
+                }
             }
             Err(_) => hasher.update([2u8]),
         }
@@ -856,6 +1114,8 @@ struct CachedEnv {
     rc: String,
     env_path: PathBuf,
     inputs: Vec<PathBuf>,
+    watch: Vec<PathBuf>,
+    validation: String,
 }
 
 fn cache_load(key: &str) -> Option<CachedEnv> {
@@ -873,14 +1133,25 @@ fn cache_load(key: &str) -> Option<CachedEnv> {
     if inputs.iter().any(|path| fs::metadata(path).is_err()) {
         return None;
     }
+    let watch = read_watch_list(&dir.join("watch"));
+    let validation = fs::read_to_string(dir.join("validation")).ok()?;
     Some(CachedEnv {
         rc,
         env_path,
         inputs,
+        watch,
+        validation,
     })
 }
 
-fn cache_store(key: &str, rc: &str, env_path: &Path, inputs: &[PathBuf]) {
+fn cache_store(
+    key: &str,
+    rc: &str,
+    env_path: &Path,
+    inputs: &[PathBuf],
+    watch: &[PathBuf],
+    validation: &str,
+) {
     let Some(root) = cache_root() else {
         return;
     };
@@ -896,9 +1167,15 @@ fn cache_store(key: &str, rc: &str, env_path: &Path, inputs: &[PathBuf]) {
         .iter()
         .map(|path| format!("{}\n", path.display()))
         .collect::<String>();
+    let watch_file = watch
+        .iter()
+        .map(|path| format!("{}\n", path.display()))
+        .collect::<String>();
     let written = fs::write(staging.join("rc"), rc)
         .and_then(|()| fs::write(staging.join("env"), env_file))
-        .and_then(|()| fs::write(staging.join("inputs"), inputs_file));
+        .and_then(|()| fs::write(staging.join("inputs"), inputs_file))
+        .and_then(|()| fs::write(staging.join("watch"), watch_file))
+        .and_then(|()| fs::write(staging.join("validation"), validation));
     if let Err(err) = written {
         debug!("cache write: {err}");
         let _ = fs::remove_dir_all(&staging);
@@ -934,17 +1211,35 @@ fn cache_prune(root: &Path) {
 
 /// Rebuild `.direnv` from the cache. Returns false when there is nothing
 /// usable, in which case the caller evaluates the flake.
-fn restore_cached(expr: &str, watched: &[PathBuf], dir: &Path, profile: &Path, rc: &Path) -> bool {
+fn restore_cached(
+    expr: &str,
+    fixed: &[PathBuf],
+    flake_dir: &Path,
+    dir: &Path,
+    profile: &Path,
+    rc: &Path,
+    sidecar: &Path,
+) -> bool {
     // Escape hatch for measurements and for bisecting a bad entry.
     if env::var_os("FLAKE_ENV_NO_CACHE").is_some() {
         return false;
     }
-    let Some(key) = cache_key(expr, watched) else {
+    // The entry is found by the fixed files alone, so a deleted layout
+    // directory still finds it. The imported files are re-hashed from the
+    // entry's watch list to decide whether the answer still holds.
+    let Some(key) = cache_key(expr, fixed, flake_dir) else {
         return false;
     };
     let Some(cached) = cache_load(&key) else {
         return false;
     };
+    let watched = merge_watch(fixed, &cached.watch);
+    let Some(validation) = cache_key(expr, &watched, flake_dir) else {
+        return false;
+    };
+    if validation != cached.validation {
+        return false;
+    }
 
     // Opening a daemon connection costs ~14ms; overlap it with the writes.
     let daemon = std::thread::spawn(Daemon::connect);
@@ -955,6 +1250,7 @@ fn restore_cached(expr: &str, watched: &[PathBuf], dir: &Path, profile: &Path, r
     if fs::write(rc, text).is_err() {
         return false;
     }
+    let _ = write_watch_list(sidecar, &cached.watch);
     let _ = fs::remove_file(profile);
     if symlink(&cached.env_path, profile).is_err() {
         return false;
@@ -970,8 +1266,12 @@ fn restore_cached(expr: &str, watched: &[PathBuf], dir: &Path, profile: &Path, r
 
 /// Record the environment just built, so the next project with the same flake
 /// contents does not evaluate it again.
-fn store_cached(expr: &str, watched: &[PathBuf], renewed: &Renewed) {
-    let Some(key) = cache_key(expr, watched) else {
+fn store_cached(expr: &str, fixed: &[PathBuf], flake_dir: &Path, renewed: &Renewed) {
+    let Some(key) = cache_key(expr, fixed, flake_dir) else {
+        return;
+    };
+    let watched = merge_watch(fixed, &renewed.watch);
+    let Some(validation) = cache_key(expr, &watched, flake_dir) else {
         return;
     };
     // Anything that names this project becomes a placeholder, so one entry
@@ -980,7 +1280,14 @@ fn store_cached(expr: &str, watched: &[PathBuf], renewed: &Renewed) {
     // the project directory.
     let cwd = env::current_dir().unwrap_or_default();
     let text = placeholder_project(&renewed.text, &cwd);
-    cache_store(&key, &text, &renewed.env_path, &renewed.inputs);
+    cache_store(
+        &key,
+        &text,
+        &renewed.env_path,
+        &renewed.inputs,
+        &renewed.watch,
+        &validation,
+    );
 }
 
 // --- nix daemon client ------------------------------------------------------
@@ -1289,6 +1596,27 @@ mod tests {
     }
 
     #[test]
+    fn semantic_hash_ignores_comments_and_layout() {
+        let plain = b"{ x = 1; }";
+        let noisy = b"# comment\n{   x\n  = 1; }\n\n";
+        assert_eq!(semantic_hash(plain), semantic_hash(noisy));
+        assert_ne!(semantic_hash(plain), semantic_hash(b"{ x = 2; }"));
+        // A string's contents are semantic, whitespace included.
+        assert_ne!(
+            semantic_hash(b"{ x = \"a b\"; }"),
+            semantic_hash(b"{ x = \"ab\"; }")
+        );
+    }
+
+    #[test]
+    fn semantic_hash_falls_back_on_hazards_and_errors() {
+        assert!(semantic_hash(b"{ self = 1; }").is_none());
+        assert!(semantic_hash(b"{ src = ./. + \"/x\"; }").is_none());
+        assert!(semantic_hash(b"{ x = readFile ./f; }").is_none());
+        assert!(semantic_hash(b"{ x = ").is_none());
+    }
+
+    #[test]
     fn zirenv_watch_lists_parse_and_render() {
         let parsed = parse_zirenv_watches("+/a/.envrc\n-/b/flake.nix\n\n/a/bare\n");
         assert_eq!(parsed, ["/a/.envrc", "/b/flake.nix", "/a/bare"]);
@@ -1313,5 +1641,74 @@ mod tests {
 
         // One relative path is legal base64, but it does not inflate.
         assert_eq!(sniff_watch_format("flake.nix"), WatchFormat::Zirenv);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("flake-env-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn merge_watch_sorts_and_dedupes() {
+        let fixed = [PathBuf::from("/b"), PathBuf::from("/a")];
+        let imported = [PathBuf::from("/b"), PathBuf::from("/c")];
+        assert_eq!(
+            merge_watch(&fixed, &imported),
+            ["/a", "/b", "/c"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn trace_watch_files_keeps_the_flake_tree() {
+        let dir = temp_dir("trace");
+        fs::write(dir.join("flake.nix"), "{ }").unwrap();
+        fs::write(dir.join("devshell.nix"), "{ }").unwrap();
+        let trace = [
+            dir.join("flake.nix"),
+            dir.join("devshell.nix"),
+            PathBuf::from("/nix/store/not-the-flake/flake.nix"),
+            PathBuf::from("«nix-internal»/derivation-internal.nix"),
+        ];
+        let watch = trace_watch_files(&trace, &dir);
+        assert_eq!(watch.len(), 2);
+        assert!(watch.iter().any(|path| path.ends_with("devshell.nix")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cache_key_ignores_comments_only_for_safe_flakes() {
+        let dir = temp_dir("key");
+        let flake = dir.join("flake.nix");
+        let watched = [flake.clone()];
+        fs::write(&flake, "{ x = 1; }").unwrap();
+        let plain = cache_key(".", &watched, &dir).unwrap();
+        fs::write(&flake, "# comment\n{ x = 1; }\n").unwrap();
+        assert_eq!(cache_key(".", &watched, &dir).unwrap(), plain);
+        fs::write(&flake, "{ x = 2; }").unwrap();
+        assert_ne!(cache_key(".", &watched, &dir).unwrap(), plain);
+        // `self` makes comment and layout edits unsafe to ignore.
+        fs::write(&flake, "{ self = 1; }").unwrap();
+        let hazard = cache_key(".", &watched, &dir).unwrap();
+        fs::write(&flake, "# comment\n{ self = 1; }\n").unwrap();
+        assert_ne!(cache_key(".", &watched, &dir).unwrap(), hazard);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scan_nix_files_is_bounded() {
+        let dir = temp_dir("scan");
+        for index in 0..3 {
+            fs::write(dir.join(format!("f{index}.nix")), "{ }").unwrap();
+        }
+        fs::write(dir.join("flake.lock"), "{}").unwrap();
+        assert_eq!(scan_nix_files(&dir, 10).len(), 3);
+        assert!(scan_nix_files(&dir, 2).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
