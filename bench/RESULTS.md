@@ -76,10 +76,32 @@ Measured from a plain shell, without the dev shell's overhead on each row.
 | `.direnv` deleted, same project path | 22 ms |
 | `.direnv` deleted, new project path | 37 ms |
 | `.direnv` deleted, shared cache disabled | 87 ms |
-| `flake.nix` edited | 381 ms |
+| `flake.nix` edited, devShell changes | 381 ms |
+| comment or layout edit only | ~1 ms |
 
 The new-project case pays ~15 ms more because the gcroot for that path does
 not exist yet and must be registered through the daemon.
+
+## Comment edits (2026-12-12)
+
+The cache key now hashes the parsed tokens of each `.nix` file and records the
+files the evaluation imported. An edit that changes only comments or layout no
+longer invalidates the environment.
+
+| scenario | flake-env |
+| --- | ---: |
+| cache hit, 3 `.nix` files | 0.76 ms |
+| cache hit, 500 unrelated `.nix` files | 0.79 ms |
+| comment in `flake.nix` | 1.7 ms |
+| comment in an imported `devshell.nix` | 1.5 ms |
+| comment plus a deleted `.direnv` | 1.3 ms |
+| add `pkgs.curl` to the devShell | 634 ms |
+| remove it again (state seen before) | 66 ms |
+
+Through direnv on the bench fixture, a comment edit is 26 ms for flake-env
+against 2.13 s for nix-direnv 3.2.0. nix-direnv re-evaluates and rebuilds the
+profile; flake-env restores the cached script. A devShell change still pays the
+evaluation and the `get-env.sh` build.
 
 ## What changed against upstream
 
@@ -95,18 +117,22 @@ not exist yet and must be registered through the daemon.
   process. That is direnv's blob or the plain list of an older zirenv. No
   `direnv` binary is needed for it.
 - The environment is cached under `$XDG_CACHE_HOME/flake-env` and keyed on the
-  contents of the files that decide staleness, so a fresh checkout of the same
-  flake reuses it. The project directory is stored as a placeholder inside the
-  cached environment and restored per checkout. Entries older than 30 days are
-  dropped when a new one is written.
+  fixed files and the files the evaluation imported, so a fresh checkout of the
+  same flake reuses it. `.nix` files are hashed by their parsed tokens, so
+  comments and layout do not invalidate. The project directory is stored as a
+  placeholder inside the cached environment and restored per checkout. Entries
+  older than 30 days are dropped when a new one is written.
 
 ## Limits
 
 - `nix print-dev-env` is the evaluator and stays a process. A cache hit costs
-  64 ms, and a source change costs ~360 ms because Nix's eval cache is keyed on
-  the flake's source hash.
+  64 ms, and a semantic source change costs ~360 ms because Nix's eval cache is
+  keyed on the flake's source hash. A comment or layout edit is served from the
+  shared cache and does not run nix.
 - A flake revision that is not in the store still needs `nix flake archive`,
   because evaluation does not materialise the input tree.
 - `--offline` does not help that call: the cost is local ingest, not network.
-- The shared cache repeats the staleness rule the mtime check already uses. A
-  file that the flake imports but that is not watched is invisible to both.
+- The key follows the `.nix` files Nix parsed during evaluation. A
+  `builtins.readFile` of JSON, TOML or another data file is not tracked, and a
+  flake that uses `self`, source positions or fetchers falls back to hashing
+  bytes, so comment edits re-evaluate it.

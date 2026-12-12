@@ -37,6 +37,13 @@ zirenv removes the process spawn and the JSON round trip from the outer layer;
 flake-env removes the nix work. zirenv's built-in `use_flake` caches nothing, so
 it runs `print-dev-env` on every activation and takes 95 ms here.
 
+An edit that changes only comments or layout no longer costs an evaluation. The
+shared cache key is built from each `.nix` file's parsed tokens, and the files
+the evaluation imported are recorded from Nix's `-v` trace, so a comment in
+`flake.nix` or in an imported file takes about 1 ms instead of a rebuild. A
+flake that references `self`, source positions, or `readFile` falls back to
+hashing bytes, because those can observe what a comment changed.
+
 `just bench` builds both implementations, runs the harness, and writes the
 tables to `target/bench/results/`. `bench/RESULTS.md` records a full run.
 
@@ -48,7 +55,10 @@ The `.envrc` calls `use flake`, the shim evaluates the shell code that the
 binary prints, and direnv applies the result. On a cache hit the binary:
 
 - compares the mtime of `flake.nix`, `flake.lock`, `devshell.toml`, the
-  `.envrc` and the direnvrc files against the cached environment;
+  `.envrc`, the direnvrc files and the files the evaluation imported against the
+  cached environment;
+- if a watched file is newer, validates the parsed contents of those files
+  against the shared cache before trusting it;
 - returns the cached environment, with the project path rewritten for this
   checkout;
 - re-encodes the watch list that direnv reads.
@@ -58,10 +68,11 @@ zirenv-only machine works.
 
 ### Cold path
 
-On a miss the binary runs `nix print-dev-env --profile`, stores the script, and
-registers the environment and its inputs as garbage-collection roots through the
-nix daemon socket. One connection carries every root (`AddIndirectRoot`).
-nix-direnv spends one `nix build --out-link` process per root.
+On a miss the binary runs `nix print-dev-env -v --profile`, stores the script,
+records the files Nix parsed in a `.watch` sidecar, and registers the
+environment and its inputs as garbage-collection roots through the nix daemon
+socket. One connection carries every root (`AddIndirectRoot`). nix-direnv
+spends one `nix build --out-link` process per root.
 
 `flake.lock` carries the NAR hash of each input, so the binary computes the
 store path of each input itself. `nix flake archive` runs only when an input is
@@ -70,8 +81,10 @@ missing from the store.
 ### Shared cache
 
 The environment is also cached outside the project, in
-`$XDG_CACHE_HOME/flake-env`, keyed on the contents of the files above. A new
-checkout, or a deleted `.direnv`, restores from that cache with no nix work. The
+`$XDG_CACHE_HOME/flake-env`, keyed on the fixed files and the files the
+evaluation imported. A new checkout, or a deleted `.direnv`, restores from that
+cache with no nix work: the fixed files find the entry, and the entry's watch
+list is re-hashed to prove the answer still holds. The
 project path appears in the cached environment (`out`, `NIX_LDFLAGS`), so the
 cache holds a placeholder and restores the current path. Entries older than 30
 days are removed as new ones are written. `FLAKE_ENV_NO_CACHE=1` skips the
@@ -135,10 +148,12 @@ thing twice. A build from a dirty tree prints `dirty`.
 - A home-manager module.
 - Shells other than bash. The shim is a bash function, and direnv calls it from
   the `.envrc`, so the limit is the same as nix-direnv's.
-- A cache key that follows imported files. The check reads `flake.nix`,
-  `flake.lock`, `devshell.toml`, `.envrc` and the direnvrcs. That is the same
-  set nix-direnv watches. A file that the flake imports and no one watches is
-  invisible to both.
+- A cache key that follows every input. The key follows the `.nix` files
+  Nix parsed during evaluation, recorded from its `-v` trace, plus the fixed
+  files. A `builtins.readFile` of JSON, TOML or another data file is not
+  tracked. A flake that uses `self`, `__curPos`, `unsafeGetAttrPos`, `readFile`,
+  `readDir`, fetchers or `./.` falls back to hashing bytes, so a comment edit
+  still re-evaluates it.
 
 ## Development
 
