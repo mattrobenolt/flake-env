@@ -22,24 +22,29 @@ being faster.
 
 | case | nix-direnv | flake-env |
 | --- | ---: | ---: |
-| `hit` (cache hit) | 49.9 ± 0.6 ms | 24.5 ± 0.3 ms |
-| `cold` (`.direnv` deleted) | 257.4 ± 0.5 ms | 25.6 ± 0.7 ms |
-| `cold-nocache` (same, shared cache off) | 259.2 ± 0.2 ms | 92.0 ± 1.5 ms |
-| `floor` (direnv alone) | 18.2 ± 0.5 ms | 17.7 ± 0.6 ms |
-| `eval-warm` (`nix print-dev-env`) | 63.6 ± 0.7 ms | — |
-| `eval-cold` (source changed) | 358.6 ± 9.1 ms | — |
+| `hit` (cache hit) | 51.8 ± 1.0 ms | 24.5 ± 0.4 ms |
+| `cold` (`.direnv` deleted) | 254.1 ± 3.7 ms | 24.9 ± 0.3 ms |
+| `cold-nocache` (same, shared cache off) | 255.6 ± 2.6 ms | 92.4 ± 2.8 ms |
+| `floor` (direnv alone) | 17.3 ± 0.4 ms | 17.0 ± 0.3 ms |
+| `eval-warm` (`nix print-dev-env`) | 65.4 ± 1.9 ms | — |
+| `eval-cold` (semantic source change) | 359.1 ± 12.5 ms | — |
+| `edit` (comment appended) | 2177 ± 25 ms | 26.0 ± 0.4 ms |
 
 The eval cases run a single command, since both implementations call the same
 `nix print-dev-env`.
 
-The floor row is the control for ordering bias: 0.5 ms apart, so a row is
+The floor row is the control for ordering bias: 0.3 ms apart, so a row is
 comparable across implementations.
 
-Above its own floor, the integration costs 32 ms on a hit and 239 ms on a
-rebuild for nix-direnv. For flake-env it costs 7 ms and 8 ms. The 92 ms
+Above its own floor, the integration costs 35 ms on a hit and 237 ms on a
+rebuild for nix-direnv. For flake-env it costs 8 ms and 8 ms. The 92 ms
 `cold-nocache` row is the honest cost of an environment this machine has never
-evaluated: 64 ms of nix evaluation and 28 ms of everything else, direnv and the
+evaluated: 65 ms of nix evaluation and 27 ms of everything else, direnv and the
 shell included.
+
+The `edit` row appends a comment to `flake.nix` before every run. nix-direnv
+re-evaluates and rebuilds, 2.18 s; flake-env hashes the parsed tokens, finds the
+same cache entry, and restores in 26 ms.
 
 Hyperfine also reports CPU time, which shows that the gap is computed work rather than waiting: 32 ms for a flake-env hit against 64 ms for nix-direnv, and 33 against 210 ms on the cold case. CPU time can exceed wall time here because direnv's Go runtime runs several threads, so read it as a relative signal. `METRICS=all` adds hardware counters, which are Linux-only.
 

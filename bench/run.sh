@@ -168,6 +168,10 @@ single eval-warm "$eval_runs" 1 "" "cd $fixture && nix print-dev-env --profile $
 single eval-cold "$eval_runs" 0 "printf '# %s\n' \$\$ >> $fixture/flake.nix" \
   "cd $fixture && nix print-dev-env --profile $work/pd2"
 
+# A comment is the edit a formatter or a person makes most often. flake-env's
+# key hashes the parsed tokens, so it restores; nix-direnv re-evaluates.
+group edit "$cold_runs" 1 "printf '# %s\n' \$(date +%s%N) >> $fixture/flake.nix" "" "$fixture"
+
 # Per-process costs are a property of the host, not a comparison, and every
 # command here runs below hyperfine's 5 ms calibration floor. Ask for them with
 # SPAWN_COST=1.

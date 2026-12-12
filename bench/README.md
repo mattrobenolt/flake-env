@@ -14,6 +14,7 @@ statistics and the tables. `just bench` builds the release binary and runs it.
 | `floor` | direnv alone, in a project with no flake. The lower bound. |
 | `eval-warm` | `nix print-dev-env` with the eval cache warm. |
 | `eval-cold` | Same, with the flake source changed before every run. |
+| `edit` | A comment is appended to `flake.nix` before every run. flake-env restores from its semantic key; nix-direnv re-evaluates. |
 
 `SPAWN_COST=1 bench/run.sh` also measures the cost of a single process
 (`direnv`, `bash`, `nix`, `sha1sum`, `mktemp`) against a `true` baseline. Those
